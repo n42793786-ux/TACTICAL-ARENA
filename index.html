@@ -2656,6 +2656,730 @@ obs.observe(document.documentElement,{
 });
 })();
 /* ======================= КОНЕЦ НАДСТРОЙКИ «ВОДЯНОЙ ЗНАК» ======================= */
+/* ============================================================================
+НАДСТРОЙКА «ЖИВОЙ ФОН МЕНЮ»:
+1) Делает #menu полупрозрачным, чтобы на фоне была видна 3D-арена.
+2) Плавно вращает камеру вокруг всей выбранной карты (радиус подстраивается
+   под размер W×D), при смене карты угол полёта НЕ сбрасывается.
+3) Создаёт бесконечные монотонные частицы (пыль, снег, неон, пепел, споры,
+   искры) индивидуально под каждую из 11 карт. 100% автономно без файлов.
+========================================================================== */
+(function(){
+'use strict';
+
+/* 1. Делаем фон меню прозрачным с мягким затемнением для читаемости текста */
+const bgStyle = document.createElement('style');
+bgStyle.textContent = [
+  '#menu{background:radial-gradient(circle at center, rgba(10,13,18,0.32) 0%, rgba(10,13,18,0.82) 100%) !important;backdrop-filter:blur(1.5px);}',
+  '#menu .panel{background:rgba(13,17,23,0.86) !important;}'
+].join('\n');
+document.head.appendChild(bgStyle);
+
+/* 2. Атмосферные пресеты под каждую из 11 карт */
+const MENU_FX = {
+  citadel: { col: 0xe6d5b0, vx:  0.9, vy:  0.15, vz:  0.4, size: 0.45, op: 0.45 }, // Песчаная пыль
+  canyon:  { col: 0xffc87a, vx:  1.4, vy:  0.25, vz: -0.5, size: 0.50, op: 0.50 }, // Горячий ветер и песок
+  glacier: { col: 0xffffff, vx:  0.4, vy: -1.60, vz:  0.3, size: 0.55, op: 0.70 }, // Медленный снегопад
+  dock:    { col: 0x00e5ff, vx: -0.3, vy:  0.55, vz:  0.3, size: 0.45, op: 0.55 }, // Неоновые огни/частицы
+  rust:    { col: 0xff9a40, vx:  0.5, vy:  0.70, vz: -0.4, size: 0.40, op: 0.50 }, // Индустриальный пепел
+  altar:   { col: 0xa8e06a, vx:  0.2, vy:  0.35, vz:  0.2, size: 0.48, op: 0.55 }, // Лесные светлячки/споры
+  orbit:   { col: 0x5ce1e6, vx: -0.6, vy:  0.10, vz:  0.6, size: 0.42, op: 0.50 }, // Энерго-пыль станции
+  metro:   { col: 0xd8c890, vx:  0.3, vy: -0.25, vz:  0.2, size: 0.38, op: 0.40 }, // Пыль в свете ламп
+  volcano: { col: 0xff5a1f, vx:  0.4, vy:  1.45, vz: -0.3, size: 0.52, op: 0.65 }, // Восходящие угольки
+  bio:     { col: 0x7fd8ff, vx:  0.1, vy:  0.40, vz: -0.1, size: 0.40, op: 0.45 }, // Стерильные микрочастицы
+  roof:    { col: 0xffd28a, vx:  1.6, vy: -0.20, vz:  0.8, size: 0.45, op: 0.45 }  // Высотный ветер на закате
+};
+
+/* 3. Создаём текстуру мягкой круглой частицы прямо в памяти (без картинок) */
+const pCanvas = document.createElement('canvas');
+pCanvas.width = pCanvas.height = 16;
+const pCtx = pCanvas.getContext('2d');
+const pGrad = pCtx.createRadialGradient(8, 8, 0, 8, 8, 8);
+pGrad.addColorStop(0, 'rgba(255,255,255,1)');
+pGrad.addColorStop(1, 'rgba(255,255,255,0)');
+pCtx.fillStyle = pGrad;
+pCtx.fillRect(0, 0, 16, 16);
+const pTex = new THREE.CanvasTexture(pCanvas);
+
+/* 4. Система частиц для меню */
+const COUNT = 450;
+const pGeo = new THREE.BufferGeometry();
+const pPos = new Float32Array(COUNT * 3);
+for (let i = 0; i < COUNT * 3; i += 3) {
+  pPos[i]     = (Math.random() - 0.5) * 140;
+  pPos[i + 1] = Math.random() * 42;
+  pPos[i + 2] = (Math.random() - 0.5) * 140;
+}
+pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+
+const pMat = new THREE.PointsMaterial({
+  size: 0.45,
+  map: pTex,
+  color: 0xe6d5b0,
+  transparent: true,
+  opacity: 0.45,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending
+});
+
+const menuParticles = new THREE.Points(pGeo, pMat);
+menuParticles.frustumCulled = false;
+scene.add(menuParticles);
+
+let curFx = MENU_FX.citadel;
+let camRadius = 38;
+let camHeight = 22;
+let lastMenuTime = performance.now() / 1000;
+
+/* Подстройка эффекта и радиуса камеры под текущую карту (без сброса угла!) */
+function syncMenuAmbience() {
+  const mIcon = document.getElementById('mapicon');
+  const mName = document.getElementById('mapname');
+  let key = 'citadel';
+
+  if (mName) {
+    const txt = mName.textContent || '';
+    if (txt.includes('Каньон')) key = 'canyon';
+    else if (txt.includes('Ледник')) key = 'glacier';
+    else if (txt.includes('Док')) key = 'dock';
+    else if (txt.includes('Цех')) key = 'rust';
+    else if (txt.includes('Алтарь')) key = 'altar';
+    else if (txt.includes('Орбита')) key = 'orbit';
+    else if (txt.includes('Метро')) key = 'metro';
+    else if (txt.includes('Вулкана')) key = 'volcano';
+    else if (txt.includes('Био')) key = 'bio';
+    else if (txt.includes('Небоскрёба')) key = 'roof';
+  }
+
+  curFx = MENU_FX[key] || MENU_FX.citadel;
+  pMat.color.setHex(curFx.col);
+  pMat.size = curFx.size;
+  pMat.opacity = curFx.op;
+
+  // Подстраиваем радиус облёта под размер выбранной арены из текста описания
+  const mNum = document.getElementById('mapnum');
+  if (mNum && mNum.textContent) {
+    const match = mNum.textContent.match(/(\d+)×(\d+)/);
+    if (match) {
+      const w = parseInt(match[1], 10);
+      const d = parseInt(match[2], 10);
+      const maxSide = Math.max(w, d);
+      camRadius = maxSide * 0.46; // Камера облетает всю карту целиком
+      camHeight = Math.max(20, maxSide * 0.24);
+    } else {
+      camRadius = 36;
+      camHeight = 20;
+    }
+  }
+}
+
+/* Следим за сменой названия карты в меню */
+const mapNameEl = document.getElementById('mapname');
+if (mapNameEl) {
+  new MutationObserver(syncMenuAmbience).observe(mapNameEl, { childList: true, characterData: true, subtree: true });
+}
+
+/* Подключаемся к отрисовке для бесконечного движения частиц и плавной камеры */
+const origRender = render;
+render = function() {
+  const now = performance.now() / 1000;
+  const dt = Math.min(0.05, Math.max(0, now - lastMenuTime));
+  lastMenuTime = now;
+
+  if (game.state === 'menu') {
+    menuParticles.visible = true;
+
+    // Плавный облёт вокруг всей карты с лёгким покачиванием по высоте
+    const angle = menuT * 0.085;
+    const bob = Math.sin(angle * 2) * 2.5;
+    camera.position.set(
+      Math.sin(angle) * camRadius,
+      camHeight + bob,
+      Math.cos(angle) * camRadius
+    );
+    camera.lookAt(0, 1.5, -2);
+
+    // Бесконечное монотонное движение частиц
+    const arr = pGeo.attributes.position.array;
+    const bound = Math.max(65, camRadius + 25);
+    for (let i = 0; i < arr.length; i += 3) {
+      arr[i]     += curFx.vx * dt;
+      arr[i + 1] += curFx.vy * dt;
+      arr[i + 2] += curFx.vz * dt;
+
+      if (arr[i] > bound) arr[i] = -bound;
+      if (arr[i] < -bound) arr[i] = bound;
+      if (arr[i + 1] > 42) arr[i + 1] = 0.5;
+      if (arr[i + 1] < 0.5) arr[i + 1] = 42;
+      if (arr[i + 2] > bound) arr[i + 2] = -bound;
+      if (arr[i + 2] < -bound) arr[i + 2] = bound;
+    }
+    pGeo.attributes.position.needsUpdate = true;
+  } else {
+    // Скрываем частицы меню во время самого матча, чтобы не мешали стрельбе
+    menuParticles.visible = false;
+  }
+
+  origRender();
+};
+
+/* Запускаем первичную синхронизацию при старте */
+setTimeout(syncMenuAmbience, 50);
+})();
+/* ======================= КОНЕЦ НАДСТРОЙКИ «ЖИВОЙ ФОН МЕНЮ» ======================= */
+/* ============================================================================
+НАДСТРОЙКА «ЦЕНТР НАСТРОЕК PRO» (ЧАСТЬ 1 ИЗ 2):
+Графика (Низкая/Средняя/Высокая), Конструктор прицела, Переназначение клавиш,
+FOV (60–105°), Громкость, Рука (правша/левша) и живой счётчик FPS.
+========================================================================== */
+(function(){
+'use strict';
+
+const CFG_KEY = 'ta_settings_v1';
+
+const DEF_CFG = {
+  gfx: 'high',
+  fov: 75,
+  vol: 100,
+  fps: true,
+  leftHand: false,
+  ch: {
+    color: '#6dff87',
+    len: 9,
+    thick: 2,
+    gap: 5,
+    dot: true,
+    outline: true,
+    dynamic: true
+  },
+  binds: {
+    fwd: 'KeyW',
+    back: 'KeyS',
+    left: 'KeyA',
+    right: 'KeyD',
+    jump: 'Space',
+    crouch: 'KeyC',
+    walk: 'ShiftLeft',
+    reload: 'KeyR',
+    use: 'KeyE',
+    inspect: 'KeyF',
+    drop: 'KeyG',
+    buy: 'KeyB',
+    score: 'Tab'
+  }
+};
+
+let CFG = JSON.parse(JSON.stringify(DEF_CFG));
+try {
+  const saved = JSON.parse(localStorage.getItem(CFG_KEY) || 'null');
+  if (saved && typeof saved === 'object') {
+    CFG = Object.assign({}, DEF_CFG, saved);
+    CFG.ch = Object.assign({}, DEF_CFG.ch, saved.ch || {});
+    CFG.binds = Object.assign({}, DEF_CFG.binds, saved.binds || {});
+  }
+} catch (e) {}
+
+function saveCfg() {
+  try { localStorage.setItem(CFG_KEY, JSON.stringify(CFG)); } catch (e) {}
+}
+
+function keyLabel(code) {
+  if (!code) return '—';
+  if (code.startsWith('Key')) return code.slice(3);
+  if (code.startsWith('Digit')) return code.slice(5);
+  const map = {
+    Space: 'ПРОБЕЛ', ShiftLeft: 'L-SHIFT', ShiftRight: 'R-SHIFT',
+    ControlLeft: 'L-CTRL', ControlRight: 'R-CTRL', AltLeft: 'L-ALT',
+    Tab: 'TAB', Enter: 'ENTER', Escape: 'ESC', Backspace: 'BACKSPACE',
+    ArrowUp: '↑', ArrowDown: '↓', ArrowLeft: '←', ArrowRight: '→'
+  };
+  return map[code] || code.toUpperCase();
+}
+
+function applyGraphics() {
+  const dpr = window.devicePixelRatio || 1;
+  if (CFG.gfx === 'low') {
+    renderer.setPixelRatio(Math.min(dpr, 0.85));
+    renderer.shadowMap.enabled = false;
+    sun.castShadow = false;
+    camera.far = 160;
+    if (scene.fog) scene.fog.far = Math.min(scene.fog.far, 105);
+  } else if (CFG.gfx === 'med') {
+    renderer.setPixelRatio(Math.min(dpr, 1.25));
+    renderer.shadowMap.enabled = true;
+    sun.castShadow = true;
+    if (sun.shadow.mapSize.width !== 1024) {
+      sun.shadow.mapSize.set(1024, 1024);
+      if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
+    }
+    camera.far = 240;
+  } else {
+    renderer.setPixelRatio(Math.min(dpr, 2));
+    renderer.shadowMap.enabled = true;
+    sun.castShadow = true;
+    if (sun.shadow.mapSize.width !== 2048) {
+      sun.shadow.mapSize.set(2048, 2048);
+      if (sun.shadow.map) { sun.shadow.map.dispose(); sun.shadow.map = null; }
+    }
+    camera.far = 300;
+  }
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  camera.updateProjectionMatrix();
+}
+
+function applyAudioAndMisc() {
+  if (typeof master !== 'undefined' && master) {
+    master.gain.value = 0.45 * (CFG.vol / 100);
+  }
+  const fpsEl = document.getElementById('ta-fps-hud');
+  if (fpsEl) fpsEl.style.display = CFG.fps ? 'block' : 'none';
+}
+
+function styleCrosshairEl(container, chCfg, gapPx) {
+  const q = container.children;
+  if (!q || q.length < 5) return;
+  const shadow = chCfg.outline ? '0 0 2px #000, 0 0 1px #000' : 'none';
+  const border = chCfg.outline ? '1px solid rgba(0,0,0,0.85)' : 'none';
+
+  for (let i = 0; i < 5; i++) {
+    q[i].style.background = chCfg.color;
+    q[i].style.boxShadow = shadow;
+    q[i].style.border = border;
+  }
+
+  const ds = Math.max(2, chCfg.thick);
+  q[0].style.display = chCfg.dot ? 'block' : 'none';
+  q[0].style.width = ds + 'px';
+  q[0].style.height = ds + 'px';
+  q[0].style.left = (-ds / 2) + 'px';
+  q[0].style.top = (-ds / 2) + 'px';
+
+  const len = chCfg.len;
+  const th = chCfg.thick;
+  const vis = len > 0 ? 'block' : 'none';
+
+  q[1].style.display = q[2].style.display = vis;
+  q[1].style.width = q[2].style.width = th + 'px';
+  q[1].style.height = q[2].style.height = len + 'px';
+  q[1].style.left = q[2].style.left = '0px';
+  q[1].style.top = q[2].style.top = '0px';
+  q[1].style.transform = `translate(${-th / 2}px, ${-gapPx - len}px)`;
+  q[2].style.transform = `translate(${-th / 2}px, ${gapPx}px)`;
+
+  q[3].style.display = q[4].style.display = vis;
+  q[3].style.width = q[4].style.width = len + 'px';
+  q[3].style.height = q[4].style.height = th + 'px';
+  q[3].style.left = q[4].style.left = '0px';
+  q[3].style.top = q[4].style.top = '0px';
+  q[3].style.transform = `translate(${-gapPx - len}px, ${-th / 2}px)`;
+  q[4].style.transform = `translate(${gapPx}px, ${-th / 2}px)`;
+}
+
+const fpsBox = document.createElement('div');
+fpsBox.id = 'ta-fps-hud';
+fpsBox.style.cssText = 'position:fixed;top:12px;left:176px;background:rgba(10,14,19,.75);border:1px solid #2a3542;border-radius:6px;padding:4px 9px;font-size:11px;font-weight:700;color:#7cfc9a;z-index:15;pointer-events:none;font-family:Consolas,monospace;';
+fpsBox.textContent = 'FPS: 60';
+document.body.appendChild(fpsBox);
+
+let fpsFrames = 0, fpsLast = performance.now();
+
+const origUpdateHUD = updateHUD;
+updateHUD = function(dt, now) {
+  origUpdateHUD(dt, now);
+  applyAudioAndMisc();
+
+  fpsFrames++;
+  const tNow = performance.now();
+  if (tNow - fpsLast >= 400) {
+    const fpsVal = Math.round((fpsFrames * 1000) / (tNow - fpsLast));
+    fpsBox.textContent = 'FPS: ' + fpsVal;
+    fpsBox.style.color = fpsVal >= 50 ? '#7cfc9a' : fpsVal >= 30 ? '#ffd257' : '#ff5340';
+    fpsFrames = 0;
+    fpsLast = tNow;
+  }
+
+  const chEl = document.getElementById('ch');
+  if (chEl && chEl.style.display !== 'none') {
+    const w = cur(), wd = WD[w.type];
+    const sp = computeSpread(wd);
+    const dynSpread = CFG.ch.dynamic ? clamp(sp * 650, 0, 55) : 0;
+    styleCrosshairEl(chEl, CFG.ch, CFG.ch.gap + dynSpread);
+  }
+};
+
+const origUpdatePlayer = updatePlayer;
+updatePlayer = function(dt, now) {
+  const b = CFG.binds;
+  const realW = keys[b.fwd], realS = keys[b.back], realA = keys[b.left], realD = keys[b.right];
+  const realJump = keys[b.jump], realCrouch = keys[b.crouch], realWalk = keys[b.walk];
+
+  const backup = {
+    KeyW: keys.KeyW, KeyS: keys.KeyS, KeyA: keys.KeyA, KeyD: keys.KeyD,
+    Space: keys.Space, KeyC: keys.KeyC, ShiftLeft: keys.ShiftLeft
+  };
+
+  keys.KeyW = !!realW;
+  keys.KeyS = !!realS;
+  keys.KeyA = !!realA;
+  keys.KeyD = !!realD;
+  keys.Space = !!realJump;
+  keys.KeyC = !!realCrouch || !!keys.ControlLeft || !!keys.ControlRight;
+  keys.ShiftLeft = !!realWalk;
+
+  origUpdatePlayer(dt, now);
+
+  Object.assign(keys, backup);
+
+  if (!scoped && vm.adsT <= 0.5 && Math.abs(camera.fov - CFG.fov) > 0.1) {
+    camera.fov = lerp(camera.fov, CFG.fov, Math.min(1, dt * 12));
+    camera.updateProjectionMatrix();
+  }
+
+  if (CFG.leftHand) {
+    vm.root.position.x = -Math.abs(vm.root.position.x);
+    vm.root.scale.x = -1;
+  } else {
+    vm.root.scale.x = 1;
+  }
+};
+
+let listeningAction = null;
+
+document.addEventListener('keydown', function(e) {
+  const t = e.target;
+  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable)) return;
+  if (listeningAction) return;
+
+  if (game.state === 'play' && !e.repeat) {
+    const b = CFG.binds;
+    if (e.code === b.score && e.code !== 'Tab') { e.preventDefault(); renderScore(); $('score').style.display = 'flex'; }
+    else if (e.code === b.buy && e.code !== 'KeyB') { e.preventDefault(); if (buyOpen) closeBuy(); else openBuy(); }
+    else if (!paused && !buyOpen && game.phase !== 'buy' && P.alive) {
+      if (e.code === b.reload && e.code !== 'KeyR') { e.preventDefault(); startReload(); }
+      else if (e.code === b.inspect && e.code !== 'KeyF') { e.preventDefault(); if (vm.relT <= 0 && !WD[cur().type].melee && cur().type !== 'charge') { vm.insT = 1.3; S.draw(); } }
+      else if (e.code === b.drop && e.code !== 'KeyG') { e.preventDefault(); dropWeapon(false); }
+      else if (e.code === b.use && e.code !== 'KeyE') { e.preventDefault(); interactDown(); }
+    }
+  }
+}, true);
+
+document.addEventListener('keyup', function(e) {
+  const b = CFG.binds;
+  if (e.code === b.score && e.code !== 'Tab') $('score').style.display = 'none';
+  if (e.code === b.use && e.code !== 'KeyE' && hold && hold.src === 'key') {
+    hold = null;
+    $('prog').style.display = 'none';
+  }
+}, true);
+/* === НАДСТРОЙКА «ЦЕНТР НАСТРОЕК PRO» (ЧАСТЬ 2А) === */
+const stCss = document.createElement('style');
+stCss.textContent = [
+  '#ta-cfg-btn-menu{width:100%;margin-top:8px;padding:10px;background:#141b24;border:1px solid #2a3542;border-radius:8px;color:#dfe7ee;font-size:13px;font-weight:700;letter-spacing:1px;cursor:pointer;transition:.15s}',
+  '#ta-cfg-btn-menu:hover{border-color:#4db2ff;color:#4db2ff}',
+  '#ta-cfg-modal{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:rgba(5,8,12,.86);z-index:85;color:#dfe7ee}',
+  '.cfg-box{width:min(760px,95vw);max-height:92vh;display:flex;flex-direction:column;background:#0f141b;border:1px solid #2a3542;border-radius:14px;padding:18px 20px;box-shadow:0 24px 70px rgba(0,0,0,.75)}',
+  '.cfg-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}',
+  '.cfg-head b{font-size:18px;letter-spacing:2px}',
+  '.cfg-x{background:#1a2330;border:1px solid #2a3542;color:#dfe7ee;border-radius:7px;width:34px;height:34px;font-size:15px;cursor:pointer}',
+  '.cfg-x:hover{border-color:#ff5340;color:#ff5340}',
+  '.cfg-tabs{display:flex;gap:8px;margin-bottom:14px;border-bottom:1px solid #1e2733;padding-bottom:10px;flex-wrap:wrap}',
+  '.cfg-tab{background:#121821;border:1px solid #2a3542;color:#8fa1b3;padding:7px 14px;border-radius:7px;font-size:12px;font-weight:700;cursor:pointer;transition:.12s}',
+  '.cfg-tab.sel{border-color:#ff9a3c;color:#ff9a3c;background:#241a10}',
+  '.cfg-body{overflow-y:auto;flex:1;padding-right:4px;display:flex;flex-direction:column;gap:12px}',
+  '.cfg-row{display:flex;align-items:center;justify-content:space-between;gap:12px;background:#121821;border:1px solid #1e2733;border-radius:9px;padding:10px 14px}',
+  '.cfg-row label{font-size:13px;font-weight:600;color:#dfe7ee}',
+  '.cfg-row small{display:block;font-size:11px;color:#7d8fa1;margin-top:2px}',
+  '.cfg-btns{display:flex;gap:6px}',
+  '.cfg-opt{background:#18202c;border:1px solid #2a3542;color:#9fb0c0;padding:6px 12px;border-radius:6px;font-size:12px;font-weight:700;cursor:pointer}',
+  '.cfg-opt.sel{border-color:#4db2ff;color:#4db2ff;background:#102030}',
+  '.ch-preview-wrap{position:relative;height:124px;background:radial-gradient(circle,#2b3542 0%,#141a22 100%);border:1px solid #2a3542;border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;flex-shrink:0}',
+  '.ch-preview-wrap span{position:absolute;bottom:6px;right:10px;font-size:10px;color:#7d8fa1;letter-spacing:1px}',
+  '#ch-prev{position:relative;width:0;height:0}',
+  '#ch-prev i{position:absolute}',
+  '.ch-grid{display:grid;grid-template-columns:1fr 1fr;gap:10px}',
+  '.ch-sw{width:22px;height:22px;border-radius:5px;border:1px solid #3a4a5c;cursor:pointer}',
+  '.bind-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}',
+  '.bind-item{display:flex;justify-content:space-between;align-items:center;background:#121821;border:1px solid #1e2733;border-radius:8px;padding:8px 12px;font-size:12px}',
+  '.bind-btn{min-width:94px;background:#1a2330;border:1px solid #3a4a5c;color:#ffd257;border-radius:6px;padding:5px 10px;font-weight:800;font-size:11px;cursor:pointer;text-align:center}',
+  '.bind-btn.wait{border-color:#ff5340;color:#ff5340;animation:pul .7s infinite}',
+  '.cfg-foot{display:flex;justify-content:space-between;margin-top:14px;padding-top:10px;border-top:1px solid #1e2733}',
+  '.cfg-reset{background:#1a2330;border:1px solid #2a3542;color:#9fb0c0;padding:8px 14px;border-radius:7px;font-size:12px;cursor:pointer}',
+  '.cfg-reset:hover{border-color:#ff5340;color:#ff5340}',
+  '.cfg-done{background:linear-gradient(180deg,#ffb257,#ff8c1a);border:none;color:#1a1206;font-weight:800;padding:8px 22px;border-radius:7px;font-size:13px;cursor:pointer}',
+  '@media(max-width:600px){.ch-grid,.bind-grid{grid-template-columns:1fr}}'
+].join('\n');
+document.head.appendChild(stCss);
+
+const menuCfgBtn = document.createElement('button');
+menuCfgBtn.type = 'button';
+menuCfgBtn.id = 'ta-cfg-btn-menu';
+menuCfgBtn.textContent = '⚙️ НАСТРОЙКИ (ГРАФИКА • ПРИЦЕЛ • УПРАВЛЕНИЕ)';
+const playBtn = document.getElementById('play');
+playBtn.parentNode.insertBefore(menuCfgBtn, playBtn.nextSibling);
+
+const pausePanel = document.querySelector('#pause .ppanel');
+if (pausePanel) {
+  const pCfgBtn = document.createElement('button');
+  pCfgBtn.type = 'button';
+  pCfgBtn.textContent = '⚙️ Настройки';
+  pCfgBtn.onclick = openCfgModal;
+  pausePanel.insertBefore(pCfgBtn, document.getElementById('tomenu'));
+}
+
+const modal = document.createElement('div');
+modal.id = 'ta-cfg-modal';
+modal.innerHTML = [
+  '<div class="cfg-box">',
+    '<div class="cfg-head"><b>⚙️ НАСТРОЙКИ ИГРЫ</b><button type="button" class="cfg-x" id="cfg-close">✕</button></div>',
+    '<div class="cfg-tabs">',
+      '<button type="button" class="cfg-tab sel" data-tab="gfx">🖥️ Графика и Игра</button>',
+      '<button type="button" class="cfg-tab" data-tab="ch">🎯 Конструктор прицела</button>',
+      '<button type="button" class="cfg-tab" data-tab="keys">⌨️ Раскладка клавиш</button>',
+    '</div>',
+    '<div class="cfg-body" id="cfg-body"></div>',
+    '<div class="cfg-foot">',
+      '<button type="button" class="cfg-reset" id="cfg-reset">Сбросить всё</button>',
+      '<button type="button" class="cfg-done" id="cfg-save-btn">Готово</button>',
+    '</div>',
+  '</div>'
+].join('');
+document.body.appendChild(modal);
+
+let curTab = 'gfx';
+
+function renderCfgTab() {
+  const body = document.getElementById('cfg-body');
+  body.innerHTML = '';
+
+  if (curTab === 'gfx') {
+    body.innerHTML = [
+      '<div class="cfg-row">',
+        '<div><label>Качество графики</label><small>Влияет на тени, чёткость картинки и дальность прорисовки</small></div>',
+        '<div class="cfg-btns" id="gfx-btns">',
+          '<button type="button" class="cfg-opt ' + (CFG.gfx === 'low' ? 'sel' : '') + '" data-v="low">Низкая</button>',
+          '<button type="button" class="cfg-opt ' + (CFG.gfx === 'med' ? 'sel' : '') + '" data-v="med">Средняя</button>',
+          '<button type="button" class="cfg-opt ' + (CFG.gfx === 'high' ? 'sel' : '') + '" data-v="high">Высокая</button>',
+        '</div>',
+      '</div>',
+      '<div class="cfg-row">',
+        '<div><label>Угол обзора (FOV): <span id="v-fov">' + CFG.fov + '°</span></label><small>Шире угол — больше обзор по краям экрана</small></div>',
+        '<input type="range" id="in-fov" min="60" max="105" step="1" value="' + CFG.fov + '" style="width:170px">',
+      '</div>',
+      '<div class="cfg-row">',
+        '<div><label>Общая громкость: <span id="v-vol">' + CFG.vol + '%</span></label><small>Громкость выстрелов, шагов, взрывов и меню</small></div>',
+        '<input type="range" id="in-vol" min="0" max="100" step="5" value="' + CFG.vol + '" style="width:170px">',
+      '</div>',
+      '<div class="cfg-row">',
+        '<div><label>Расположение оружия в руках</label><small>Переключение между правой и левой рукой</small></div>',
+        '<div class="cfg-btns">',
+          '<button type="button" class="cfg-opt ' + (!CFG.leftHand ? 'sel' : '') + '" id="hand-r">Правая</button>',
+          '<button type="button" class="cfg-opt ' + (CFG.leftHand ? 'sel' : '') + '" id="hand-l">Левая</button>',
+        '</div>',
+      '</div>',
+      '<div class="cfg-row">',
+        '<div><label>Счётчик кадров (FPS) в бою</label><small>Показывать индикатор производительности вверху экрана</small></div>',
+        '<div class="cfg-btns">',
+          '<button type="button" class="cfg-opt ' + (CFG.fps ? 'sel' : '') + '" id="fps-on">Вкл</button>',
+          '<button type="button" class="cfg-opt ' + (!CFG.fps ? 'sel' : '') + '" id="fps-off">Выкл</button>',
+        '</div>',
+      '</div>'
+    ].join('');
+
+    body.querySelectorAll('#gfx-btns button').forEach(function(b) {
+      b.onclick = function() {
+        CFG.gfx = b.dataset.v; saveCfg(); applyGraphics(); renderCfgTab(); S.click();
+      };
+    });
+
+    const inFov = document.getElementById('in-fov');
+    inFov.oninput = function() {
+      CFG.fov = parseInt(inFov.value, 10);
+      document.getElementById('v-fov').textContent = CFG.fov + '°';
+      saveCfg();
+    };
+
+    const inVol = document.getElementById('in-vol');
+    inVol.oninput = function() {
+      CFG.vol = parseInt(inVol.value, 10);
+      document.getElementById('v-vol').textContent = CFG.vol + '%';
+      applyAudioAndMisc(); saveCfg();
+    };
+
+    document.getElementById('hand-r').onclick = function() { CFG.leftHand = false; saveCfg(); renderCfgTab(); S.click(); };
+    document.getElementById('hand-l').onclick = function() { CFG.leftHand = true; saveCfg(); renderCfgTab(); S.click(); };
+    document.getElementById('fps-on').onclick = function() { CFG.fps = true; applyAudioAndMisc(); saveCfg(); renderCfgTab(); S.click(); };
+    document.getElementById('fps-off').onclick = function() { CFG.fps = false; applyAudioAndMisc(); saveCfg(); renderCfgTab(); S.click(); };
+  }
+  else if (curTab === 'ch') {
+    const c = CFG.ch;
+    body.innerHTML = [
+      '<div class="ch-preview-wrap">',
+        '<div id="ch-prev"><i></i><i></i><i></i><i></i><i></i></div>',
+        '<span>ПРЕДПРОСМОТР ПРИЦЕЛА</span>',
+      '</div>',
+      '<div class="ch-grid">',
+        '<div class="cfg-row">',
+          '<label>Цвет прицела</label>',
+          '<div style="display:flex;gap:5px;align-items:center">',
+            '<input type="color" id="ch-col" value="' + c.color + '" style="width:32px;height:26px;border:none;background:none;cursor:pointer">',
+            '<button type="button" class="ch-sw" data-p="#6dff87" style="background:#6dff87"></button>',
+            '<button type="button" class="ch-sw" data-p="#00e5ff" style="background:#00e5ff"></button>',
+            '<button type="button" class="ch-sw" data-p="#ff5340" style="background:#ff5340"></button>',
+            '<button type="button" class="ch-sw" data-p="#ffd257" style="background:#ffd257"></button>',
+            '<button type="button" class="ch-sw" data-p="#ffffff" style="background:#ffffff"></button>',
+          '</div>',
+        '</div>',
+        '<div class="cfg-row">',
+          '<label>Длина линий: <span id="v-clen">' + c.len + '</span></label>',
+          '<input type="range" id="ch-len" min="0" max="24" step="1" value="' + c.len + '" style="width:125px">',
+        '</div>',
+        '<div class="cfg-row">',
+          '<label>Толщина: <span id="v-cth">' + c.thick + '</span></label>',
+          '<input type="range" id="ch-th" min="1" max="6" step="1" value="' + c.thick + '" style="width:125px">',
+        '</div>',
+        '<div class="cfg-row">',
+          '<label>Зазор в центре: <span id="v-cgap">' + c.gap + '</span></label>',
+          '<input type="range" id="ch-gap" min="0" max="22" step="1" value="' + c.gap + '" style="width:125px">',
+        '</div>',
+        '<div class="cfg-row">',
+          '<label>Точка в центре</label>',
+          '<button type="button" class="cfg-opt ' + (c.dot ? 'sel' : '') + '" id="ch-dot">' + (c.dot ? 'Вкл' : 'Выкл') + '</button>',
+        '</div>',
+        '<div class="cfg-row">',
+          '<label>Чёрная обводка</label>',
+          '<button type="button" class="cfg-opt ' + (c.outline ? 'sel' : '') + '" id="ch-out">' + (c.outline ? 'Вкл' : 'Выкл') + '</button>',
+        '</div>',
+        '<div class="cfg-row" style="grid-column:1/-1">',
+          '<div><label>Режим прицела</label><small>Динамический расширяется при беге и стрельбе</small></div>',
+          '<button type="button" class="cfg-opt ' + (c.dynamic ? 'sel' : '') + '" id="ch-dyn">' + (c.dynamic ? 'Динамический' : 'Статичный') + '</button>',
+        '</div>',
+      '</div>'
+    ].join('');
+
+    const updPrev = function() {
+      styleCrosshairEl(document.getElementById('ch-prev'), CFG.ch, CFG.ch.gap);
+      saveCfg();
+    };
+    updPrev();
+
+    const colIn = document.getElementById('ch-col');
+    colIn.oninput = function() { CFG.ch.color = colIn.value; updPrev(); };
+    body.querySelectorAll('[data-p]').forEach(function(b) {
+      b.onclick = function() { CFG.ch.color = b.dataset.p; colIn.value = b.dataset.p; updPrev(); S.click(); };
+    });
+
+    const lenIn = document.getElementById('ch-len');
+    lenIn.oninput = function() { CFG.ch.len = +lenIn.value; document.getElementById('v-clen').textContent = lenIn.value; updPrev(); };
+
+    const thIn = document.getElementById('ch-th');
+    thIn.oninput = function() { CFG.ch.thick = +thIn.value; document.getElementById('v-cth').textContent = thIn.value; updPrev(); };
+
+    const gapIn = document.getElementById('ch-gap');
+    gapIn.oninput = function() { CFG.ch.gap = +gapIn.value; document.getElementById('v-cgap').textContent = gapIn.value; updPrev(); };
+
+    document.getElementById('ch-dot').onclick = function() { CFG.ch.dot = !CFG.ch.dot; saveCfg(); renderCfgTab(); S.click(); };
+    document.getElementById('ch-out').onclick = function() { CFG.ch.outline = !CFG.ch.outline; saveCfg(); renderCfgTab(); S.click(); };
+    document.getElementById('ch-dyn').onclick = function() { CFG.ch.dynamic = !CFG.ch.dynamic; saveCfg(); renderCfgTab(); S.click(); };
+  }
+
+  else if (curTab === 'keys') {
+    const labels = [
+      ['fwd', 'Движение вперёд'], ['back', 'Движение назад'],
+      ['left', 'Шаг влево'], ['right', 'Шаг вправо'],
+      ['jump', 'Прыжок'], ['crouch', 'Присесть'],
+      ['walk', 'Тихий шаг'], ['reload', 'Перезарядка'],
+      ['use', 'Взаимодействие / Заряд'], ['inspect', 'Осмотр оружия'],
+      ['drop', 'Выбросить оружие'], ['buy', 'Меню закупки'],
+      ['score', 'Таблица счёта']
+    ];
+
+    const hint = document.createElement('div');
+    hint.style.cssText = 'font-size:11px;color:#7d8fa1;margin-bottom:2px;';
+    hint.textContent = 'Нажмите на кнопку напротив действия, а затем нажмите нужную клавишу (ESC — отмена).';
+    body.appendChild(hint);
+
+    const grid = document.createElement('div');
+    grid.className = 'bind-grid';
+
+    labels.forEach(function(pair) {
+      const act = pair[0], title = pair[1];
+      const item = document.createElement('div');
+      item.className = 'bind-item';
+      const span = document.createElement('span');
+      span.textContent = title;
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'bind-btn' + (listeningAction === act ? ' wait' : '');
+      btn.textContent = listeningAction === act ? 'Нажмите клавишу...' : keyLabel(CFG.binds[act]);
+      btn.onclick = function() {
+        listeningAction = act;
+        renderCfgTab();
+        S.click();
+      };
+      item.appendChild(span);
+      item.appendChild(btn);
+      grid.appendChild(item);
+    });
+
+    body.appendChild(grid);
+  }
+}
+
+window.addEventListener('keydown', function(e) {
+  if (!listeningAction) return;
+  e.preventDefault();
+  e.stopPropagation();
+  if (e.code !== 'Escape') {
+    CFG.binds[listeningAction] = e.code;
+    saveCfg();
+  }
+  listeningAction = null;
+  renderCfgTab();
+  S.buy();
+}, true);
+
+function openCfgModal() {
+  listeningAction = null;
+  modal.style.display = 'flex';
+  renderCfgTab();
+  S.click();
+}
+
+function closeCfgModal() {
+  listeningAction = null;
+  modal.style.display = 'none';
+  S.click();
+}
+
+menuCfgBtn.onclick = openCfgModal;
+document.getElementById('cfg-close').onclick = closeCfgModal;
+document.getElementById('cfg-save-btn').onclick = closeCfgModal;
+modal.onclick = function(e) { if (e.target === modal) closeCfgModal(); };
+
+modal.querySelectorAll('.cfg-tab').forEach(function(t) {
+  t.onclick = function() {
+    listeningAction = null;
+    curTab = t.dataset.tab;
+    modal.querySelectorAll('.cfg-tab').forEach(function(x) { x.classList.remove('sel'); });
+    t.classList.add('sel');
+    renderCfgTab();
+    S.click();
+  };
+});
+
+document.getElementById('cfg-reset').onclick = function() {
+  CFG = JSON.parse(JSON.stringify(DEF_CFG));
+  saveCfg();
+  applyGraphics();
+  applyAudioAndMisc();
+  renderCfgTab();
+  S.buy();
+};
+
+applyGraphics();
+applyAudioAndMisc();
+})();
+/* ======================= КОНЕЦ НАДСТРОЙКИ «ЦЕНТР НАСТРОЕК PRO» ======================= */
 
 buildWorld();buildBuy();updSlots();setSlot(2);initNick();initAvatar();tick();
 }
