@@ -3380,7 +3380,83 @@ applyGraphics();
 applyAudioAndMisc();
 })();
 /* ======================= КОНЕЦ НАДСТРОЙКИ «ЦЕНТР НАСТРОЕК PRO» ======================= */
-
+/* ============================================================================
+НАДСТРОЙКА «ПОЛНОЭКРАННЫЙ РЕЖИМ» v2:
+1) Квадратная кнопка в правом верхнем углу — видна СРАЗУ в главном меню,
+   в паузе и на итогах матча; в бою и в закупке автоматически скрыта.
+   Иконка рисуется вектором кодом (без внешних ассетов).
+2) Кнопка в меню паузы перед «В главное меню».
+3) Горячие клавиши F11 / Alt+Enter в любом состоянии игры.
+Вставлено ОДНИМ блоком поверх существующего кода: ни одна строка выше
+не удалена и не изменена, цикл tick() не затронут.
+========================================================================== */
+(function(){
+'use strict';
+const FS_EL=document.documentElement;
+if(!(FS_EL.requestFullscreen||FS_EL.webkitRequestFullscreen||FS_EL.mozRequestFullScreen||FS_EL.msRequestFullscreen))return;
+function fsCurrent(){return document.fullscreenElement||document.webkitFullscreenElement||document.mozFullScreenElement||document.msFullscreenElement||null;}
+function fsDenied(){if(game.state==='play')note('⚠️ Браузер не разрешил полноэкранный режим');}
+function fsEnter(){try{let p;
+if(FS_EL.requestFullscreen)p=FS_EL.requestFullscreen({navigationUI:'hide'});
+else if(FS_EL.webkitRequestFullscreen)p=FS_EL.webkitRequestFullscreen();
+else if(FS_EL.mozRequestFullScreen)p=FS_EL.mozRequestFullScreen();
+else p=FS_EL.msRequestFullscreen();
+if(p&&p.catch)p.catch(fsDenied);}catch(e){fsDenied();}}
+function fsExit(){try{let p;
+if(document.exitFullscreen)p=document.exitFullscreen();
+else if(document.webkitExitFullscreen)p=document.webkitExitFullscreen();
+else if(document.mozCancelFullScreen)p=document.mozCancelFullScreen();
+else if(document.msExitFullscreen)p=document.msExitFullscreen();
+if(p&&p.catch)p.catch(function(){});}catch(e){}}
+function fsToggle(){if(fsCurrent())fsExit();else fsEnter();S.click();}
+/* --- векторные иконки: уголки наружу = войти, внутрь = выйти --- */
+const FS_OFF='<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/></svg>';
+const FS_ON='<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5"/></svg>';
+/* --- стили в палитре игры; z-index 60: выше меню, ниже всех модальных окон --- */
+const fsStyle=document.createElement('style');
+fsStyle.textContent=[
+'#ta-fs-corner{position:fixed;top:12px;right:12px;z-index:60;width:44px;height:44px;display:none;align-items:center;justify-content:center;padding:0;background:rgba(13,17,23,.92);border:1px solid #2a3542;border-radius:10px;color:#dfe7ee;cursor:pointer;transition:.15s;box-shadow:0 6px 20px rgba(0,0,0,.5)}',
+'#ta-fs-corner:hover{border-color:#4db2ff;color:#4db2ff}',
+'#ta-fs-corner.on{border-color:#ff9a3c;color:#ff9a3c}',
+'#ta-fs-corner svg{display:block;pointer-events:none}',
+'#ta-fs-pause:hover{border-color:#4db2ff;color:#4db2ff}',
+'@media (max-width:620px){#ta-fs-corner{width:38px;height:38px;top:8px;right:8px}}'
+].join('');
+document.head.appendChild(fsStyle);
+/* --- угловая кнопка --- */
+const fsCorner=document.createElement('button');
+fsCorner.type='button';fsCorner.id='ta-fs-corner';
+document.body.appendChild(fsCorner);
+/* --- кнопка в паузе: перед «В главное меню», стиль .ppanel button наследуется --- */
+const fsPauseBtn=document.createElement('button');
+fsPauseBtn.type='button';fsPauseBtn.id='ta-fs-pause';
+$('tomenu').parentNode.insertBefore(fsPauseBtn,$('tomenu'));
+function fsUpd(){const on=!!fsCurrent();
+fsCorner.innerHTML=on?FS_ON:FS_OFF;
+fsCorner.classList.toggle('on',on);
+fsCorner.title=on?'Выйти из полного экрана [F11]':'Полноэкранный режим [F11]';
+fsPauseBtn.textContent=on?'🖥️ Оконный режим [F11]':'🖥️ Полный экран [F11]';}
+fsCorner.addEventListener('click',fsToggle);
+fsPauseBtn.addEventListener('click',fsToggle);
+document.addEventListener('fullscreenchange',fsUpd);
+document.addEventListener('webkitfullscreenchange',fsUpd);
+/* --- горячие клавиши: F11 везде; Alt+Enter вне полей ввода --- */
+document.addEventListener('keydown',function(e){
+const t=e.target,typing=t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.isContentEditable);
+if(e.code==='F11'){e.preventDefault();if(!e.repeat)fsToggle();}
+else if(e.code==='Enter'&&e.altKey&&!typing){e.preventDefault();if(!e.repeat)fsToggle();}
+},true);
+/* --- показ/скрытие угловой кнопки: обёртка render, tick() не трогаем --- */
+let fsVis=null;
+const fsRenderPrev=render;
+render=function(){
+const show=(game.state==='menu'||game.state==='over'||paused)&&!buyOpen;
+if(show!==fsVis){fsVis=show;fsCorner.style.display=show?'flex':'none';}
+fsRenderPrev();
+};
+fsUpd();
+})();
+/* ======================= КОНЕЦ НАДСТРОЙКИ «ПОЛНОЭКРАННЫЙ РЕЖИМ» v2 ======================= */
 buildWorld();buildBuy();updSlots();setSlot(2);initNick();initAvatar();tick();
 }
 (function(){
